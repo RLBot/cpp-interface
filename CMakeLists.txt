@@ -5,6 +5,7 @@ project(RLBotCPP VERSION 2.0.0)
 option(RLBOT_CPP_ENABLE_LTO "Enable RLBotCPP link-time optimization" ON)
 option(RLBOT_CPP_ENABLE_TRACY "Enable tracy profiler" OFF)
 option(RLBOT_CPP_BUILD_BENCHMARK "Build benchmark application" OFF)
+option(RLBOT_CPP_USE_IO_URING "Use Linux io_uring transport backend" ON)
 
 include(CheckIPOSupported)
 check_ipo_supported(RESULT LTO_SUPPORTED)
@@ -83,7 +84,7 @@ if(NOT FLATC_RESULT STREQUAL "0")
 	)
 endif()
 
-if(LINUX OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if((LINUX OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND RLBOT_CPP_USE_IO_URING)
 	FetchContent_Declare(liburing
 		GIT_REPOSITORY https://github.com/axboe/liburing.git
 		GIT_TAG liburing-2.9
