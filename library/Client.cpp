@@ -8,12 +8,23 @@
 
 #ifdef _WIN32
 #include "WsaData.h"
-#else
+#elif defined(RLBOT_CPP_USE_IO_URING)
 #include <liburing.h>
+#else
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <condition_variable>
+#include <cstring>
+#include <shared_mutex>
 #include <thread>
 
 using namespace rlbot;
@@ -36,6 +47,14 @@ rlbot::flat::InterfacePacketT buildInterfacePacket (T &&packet_) noexcept
 	rlbot::flat::InterfacePacketT interfacePacket;
 	interfacePacket.message.Set (std::move (packet_));
 	return interfacePacket;
+}
+
+std::array<std::shared_ptr<Pool<Buffer>>, 4> makeBufferPools () noexcept
+{
+	std::array<std::shared_ptr<Pool<Buffer>>, 4> pools;
+	for (unsigned i = 0; auto &pool : pools)
+		pool = Pool<Buffer>::create ("Buffer " + std::to_string (i++));
+	return pools;
 }
 }
 
@@ -77,7 +96,7 @@ public:
 	WSAOVERLAPPED inOverlapped;
 	/// @brief WSASend overlapped
 	WSAOVERLAPPED outOverlapped;
-#else
+#elif defined(RLBOT_CPP_USE_IO_URING)
 	/// @brief Read iov
 	iovec readIov;
 	/// @brief io uring
@@ -104,7 +123,37 @@ public:
 	int botWakeupOverlapped;
 	/// @brief Discriminator for quit event
 	int quitOverlapped;
+#else
+	/// @brief Drain wakeup eventfd before inspecting state
+	void drainWakeup () noexcept;
+
+	/// @brief Flush queued outbound messages with non-blocking sendmsg
+	/// @param[out] wantWrite_ Set true if more bytes remain pending (wait for POLLOUT)
+	/// @return false on fatal socket error (terminate() already called)
+	bool flushWrites (bool &wantWrite_) noexcept;
+
+	/// @brief Wakeup eventfd for poll() loop
+	int wakeupFd = -1;
 #endif
+
+	/// @brief Guards backend wakeup handle (iocpHandle / ringDestructor / wakeupFd) against teardown
+	std::mutex wakeupMutex;
+
+	enum class LifecycleState
+	{
+		Idle,
+		Connecting,
+		Connected,
+		Joining,
+	};
+
+	/// @brief Protects lifecycleState transitions (never held across connect I/O or thread join)
+	std::mutex lifecycleMutex;
+	std::condition_variable lifecycleCv;
+	LifecycleState lifecycleState = LifecycleState::Idle;
+	std::uint64_t joinGeneration  = 0;
+	/// @brief Shared-locked by sendInterfacePacket(), unique-locked by join()/connect()
+	std::shared_mutex sendMutex;
 
 	/// @brief Service thread
 	std::thread serviceThread;
@@ -112,9 +161,11 @@ public:
 	std::atomic_bool quit = false;
 	/// @brief Whether manager is running
 	std::atomic_bool running = false;
+	/// @brief Whether outbound sends are currently accepted for the active connection
+	std::atomic_bool acceptingWrites = false;
 
 	std::condition_variable writerIdleCv;
-	bool writerIdle = false;
+	bool writerIdle = true;
 
 	/// @brief Socket connected to RLBotServer
 	UniqueSocket sock;
@@ -123,7 +174,7 @@ public:
 	std::mutex writerMutex;
 
 	/// @brief Buffer pool
-	std::array<std::shared_ptr<Pool<Buffer>>, 4> bufferPools;
+	std::array<std::shared_ptr<Pool<Buffer>>, 4> bufferPools = makeBufferPools ();
 	/// @brief Buffer pool index for round-robining
 	std::atomic_uint bufferPoolIndex = 0;
 
@@ -149,11 +200,14 @@ public:
 
 ClientImpl::~ClientImpl () noexcept
 {
+	terminate ();
 	join ();
 }
 
 void ClientImpl::terminate () noexcept
 {
+	acceptingWrites.store (false, std::memory_order_release);
+
 	{
 		auto const lock = std::scoped_lock (writerMutex);
 		writerIdle      = true;
@@ -161,34 +215,109 @@ void ClientImpl::terminate () noexcept
 
 	writerIdleCv.notify_all ();
 
-	quit.store (true, std::memory_order_relaxed);
+	quit.store (true, std::memory_order_release);
 
 	pushEvent (COMPLETION_KEY_QUIT);
 }
 
 void ClientImpl::join () noexcept
 {
-	if (running.load (std::memory_order_relaxed))
-		serviceThread.join ();
+	std::thread threadToJoin;
+	{
+		auto lock            = std::unique_lock (lifecycleMutex);
+		auto const targetGen = joinGeneration;
+		if (lifecycleState == LifecycleState::Joining)
+		{
+			lifecycleCv.wait (lock, [&] { return joinGeneration != targetGen; });
+			return;
+		}
+		if (lifecycleState == LifecycleState::Connecting)
+		{
+			lifecycleCv.wait (lock, [&] {
+				return joinGeneration != targetGen || lifecycleState != LifecycleState::Connecting;
+			});
+			if (joinGeneration != targetGen)
+				return;
+		}
+
+		if (lifecycleState == LifecycleState::Idle)
+			return;
+
+		if (lifecycleState == LifecycleState::Joining)
+		{
+			lifecycleCv.wait (lock, [&] { return joinGeneration != targetGen; });
+			return;
+		}
+
+		lifecycleState = LifecycleState::Joining;
+		threadToJoin   = std::move (serviceThread);
+	}
+
+	if (threadToJoin.joinable ())
+		threadToJoin.join ();
+
+	acceptingWrites.store (false, std::memory_order_release);
+
+	// Wait for any in-flight sendInterfacePacket() producers to finish before tearing down state.
+	auto const sendDrainLock = std::unique_lock (sendMutex);
+
+#ifdef _WIN32
+	if (sock)
+		CancelIoEx (reinterpret_cast<HANDLE> (sock->fd ()), nullptr);
+#endif
 
 	sock.reset ();
 
 #ifdef _WIN32
-	if (iocpHandle)
 	{
-		if (!CloseHandle (iocpHandle))
-			error ("CloseHandle: %s\n", errorMessage ());
-		iocpHandle = nullptr;
+		auto const lock = std::scoped_lock (wakeupMutex);
+		if (iocpHandle)
+		{
+			if (!CloseHandle (iocpHandle))
+				error ("CloseHandle: %s\n", errorMessage ());
+			iocpHandle = nullptr;
+		}
+	}
+#elif defined(RLBOT_CPP_USE_IO_URING)
+	{
+		auto const lock = std::scoped_lock (wakeupMutex);
+		ringDestructor.reset ();
 	}
 #else
-	ringDestructor.reset ();
+	{
+		auto const lock = std::scoped_lock (wakeupMutex);
+		if (wakeupFd >= 0)
+		{
+			if (::close (wakeupFd) != 0)
+				error ("close(eventfd): %s\n", std::strerror (errno));
+			wakeupFd = -1;
+		}
+	}
 #endif
 
-	outputQueue.clear ();
+	inBuffer.reset ();
+	inStartOffset = 0;
+	inEndOffset   = 0;
+
+	{
+		auto const lock = std::scoped_lock (writerMutex);
+		writerIdle      = true;
+		outStartOffset  = 0;
+		iov.clear ();
+		outputQueue.clear ();
+	}
+	writerIdleCv.notify_all ();
 
 	quit.store (false, std::memory_order_relaxed);
 
-	running.store (false, std::memory_order_relaxed);
+	running.store (false, std::memory_order_release);
+
+	{
+		auto const lock = std::scoped_lock (lifecycleMutex);
+		++joinGeneration;
+		lifecycleState = LifecycleState::Idle;
+	}
+	lifecycleCv.notify_all ();
 }
 
 void ClientImpl::requestRead () noexcept
@@ -211,7 +340,7 @@ void ClientImpl::requestRead () noexcept
 			terminate ();
 		}
 	}
-#else
+#elif defined(RLBOT_CPP_USE_IO_URING)
 	ZoneScopedNS ("io_uring_prep_readv", 16);
 
 	auto lock = std::unique_lock (ringSQMutex);
@@ -260,6 +389,8 @@ void ClientImpl::requestRead () noexcept
 			error ("io_uring_submit: not submitted\n");
 		terminate ();
 	}
+#else
+	// POSIX poll() backend monitors POLLIN continuously on serviceThread.
 #endif
 }
 
@@ -278,6 +409,11 @@ void ClientImpl::requestWriteLocked (std::unique_lock<std::mutex> &lock_) noexce
 {
 	ZoneScopedNS ("requestWriteLocked", 16);
 
+#if !defined(_WIN32) && !defined(RLBOT_CPP_USE_IO_URING)
+	lock_.unlock ();
+	pushEvent (COMPLETION_KEY_WRITE_QUEUE);
+	return;
+#else
 	if (!iov.empty ())
 	{
 		lock_.unlock ();
@@ -320,7 +456,7 @@ void ClientImpl::requestWriteLocked (std::unique_lock<std::mutex> &lock_) noexce
 			terminate ();
 			return;
 		}
-#else
+#elif defined(RLBOT_CPP_USE_IO_URING)
 		ZoneScopedNS ("io_uring_prep_writev", 16);
 
 		auto lock = std::unique_lock (ringSQMutex);
@@ -379,7 +515,153 @@ void ClientImpl::requestWriteLocked (std::unique_lock<std::mutex> &lock_) noexce
 		}
 #endif
 	}
+#endif
 }
+
+#if !defined(_WIN32) && !defined(RLBOT_CPP_USE_IO_URING)
+void ClientImpl::drainWakeup () noexcept
+{
+	std::uint64_t val = 0;
+	for (;;)
+	{
+		auto const rc = ::read (wakeupFd, &val, sizeof (val));
+		if (rc >= 0)
+			continue;
+		if (errno == EINTR)
+			continue;
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+			return;
+		error ("eventfd read: %s\n", std::strerror (errno));
+		return;
+	}
+}
+
+bool ClientImpl::flushWrites (bool &wantWrite_) noexcept
+{
+	ZoneScopedNS ("flushWrites", 16);
+	wantWrite_ = false;
+
+#ifdef IOV_MAX
+	constexpr std::size_t MAX_IOV =
+	    std::min<std::size_t> (PREALLOCATED_BUFFERS, static_cast<std::size_t> (IOV_MAX));
+#else
+	constexpr std::size_t MAX_IOV = PREALLOCATED_BUFFERS;
+#endif
+	std::array<iovec, MAX_IOV> localIov;
+	std::array<Pool<Buffer>::Ref, MAX_IOV> heldBuffers;
+
+	constexpr std::size_t MAX_BATCHES_PER_FLUSH = 8;
+	for (std::size_t batch = 0; batch < MAX_BATCHES_PER_FLUSH; ++batch)
+	{
+		if (quit.load (std::memory_order_acquire))
+			return false;
+
+		std::size_t count = 0;
+		{
+			auto lock = std::unique_lock (writerMutex);
+			if (outputQueue.empty ())
+			{
+				writerIdle = true;
+				lock.unlock ();
+				writerIdleCv.notify_all ();
+				return true;
+			}
+
+			std::size_t startOffset = outStartOffset;
+			for (auto const &message : outputQueue)
+			{
+				auto const span = message.span ();
+				assert (span.size () > startOffset);
+
+				localIov[count].iov_base = const_cast<std::uint8_t *> (span.data () + startOffset);
+				localIov[count].iov_len  = span.size () - startOffset;
+				heldBuffers[count]       = message.buffer ();
+				++count;
+
+				startOffset = 0;
+				if (count >= MAX_IOV)
+					break;
+			}
+		}
+
+		msghdr msg{};
+		msg.msg_iov    = localIov.data ();
+		msg.msg_iovlen = count;
+
+		ssize_t rc;
+		do
+		{
+			rc = ::sendmsg (sock->fd (), &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+		} while (rc < 0 && errno == EINTR);
+		int const savedErrno = rc < 0 ? errno : 0;
+
+		for (std::size_t i = 0; i < count; ++i)
+			heldBuffers[i].reset ();
+
+		if (rc < 0)
+		{
+			if (savedErrno == EAGAIN || savedErrno == EWOULDBLOCK)
+			{
+				wantWrite_ = true;
+				return true;
+			}
+
+			error ("sendmsg: %s\n", std::strerror (savedErrno));
+			terminate ();
+			return false;
+		}
+
+		if (rc == 0)
+		{
+			wantWrite_ = true;
+			return true;
+		}
+
+		std::size_t written = static_cast<std::size_t> (rc);
+		{
+			auto lock = std::unique_lock (writerMutex);
+			auto it   = std::begin (outputQueue);
+			while (written > 0)
+			{
+				assert (it != std::end (outputQueue));
+				auto const size = it->sizeWithHeader ();
+				auto const rem  = size - outStartOffset;
+
+				if (written < rem) [[unlikely]]
+				{
+					ZoneScopedNS ("partial write", 16);
+					outStartOffset += written;
+					written = 0;
+					break;
+				}
+
+				written -= rem;
+				outStartOffset = 0;
+				++it;
+			}
+
+			if (it != std::begin (outputQueue)) [[likely]]
+				outputQueue.erase (std::begin (outputQueue), it);
+
+			if (outputQueue.empty ())
+			{
+				writerIdle = true;
+				lock.unlock ();
+				writerIdleCv.notify_all ();
+				return true;
+			}
+		}
+
+		if (batch + 1 == MAX_BATCHES_PER_FLUSH)
+		{
+			wantWrite_ = true;
+			return true;
+		}
+	}
+
+	return true;
+}
+#endif
 
 Pool<Buffer>::Ref ClientImpl::getBuffer () noexcept
 {
@@ -391,48 +673,82 @@ Pool<Buffer>::Ref ClientImpl::getBuffer () noexcept
 void ClientImpl::pushEvent (int event_) noexcept
 {
 #ifdef _WIN32
+	auto const lock = std::scoped_lock (wakeupMutex);
 	if (iocpHandle)
 	{
 		auto const rc = PostQueuedCompletionStatus (iocpHandle, 0, event_, nullptr);
 		if (!rc)
 			error ("PostQueuedCompletionStatus: %s\n", errorMessage ());
 	}
-#else
-	if (ringDestructor)
+#elif defined(RLBOT_CPP_USE_IO_URING)
+	bool failed = false;
 	{
-		auto lock = std::unique_lock (ringSQMutex);
-
-		auto const sqe = io_uring_get_sqe (&ring);
-		assert (sqe);
-		if (!sqe)
+		auto const wlock = std::scoped_lock (wakeupMutex);
+		if (ringDestructor)
 		{
-			lock.unlock ();
-			error ("io_uring_get_sqe: Queue is full\n");
-			terminate ();
-			return;
-		}
+			auto lock = std::unique_lock (ringSQMutex);
 
-		io_uring_prep_nop (sqe);
-
-		if (event_ == COMPLETION_KEY_QUIT)
-			io_uring_sqe_set_data (sqe, &quitOverlapped);
-
-		auto const rc = io_uring_submit (&ring);
-		lock.unlock ();
-		if (rc <= 0)
-		{
-			if (rc < 0)
-				error ("io_uring_submit: %s\n", std::strerror (-rc));
+			auto const sqe = io_uring_get_sqe (&ring);
+			assert (sqe);
+			if (!sqe)
+			{
+				lock.unlock ();
+				error ("io_uring_get_sqe: Queue is full\n");
+				failed = true;
+			}
 			else
-				error ("io_uring_submit: not submitted\n");
-			terminate ();
+			{
+				io_uring_prep_nop (sqe);
+
+				if (event_ == COMPLETION_KEY_QUIT)
+					io_uring_sqe_set_data (sqe, &quitOverlapped);
+
+				auto const rc = io_uring_submit (&ring);
+				lock.unlock ();
+				if (rc <= 0)
+				{
+					if (rc < 0)
+						error ("io_uring_submit: %s\n", std::strerror (-rc));
+					else
+						error ("io_uring_submit: not submitted\n");
+					failed = true;
+				}
+			}
 		}
+	}
+	if (failed && event_ != COMPLETION_KEY_QUIT)
+		terminate ();
+#else
+	(void)event_;
+	auto const lock = std::scoped_lock (wakeupMutex);
+	if (wakeupFd < 0)
+		return;
+
+	std::uint64_t const one = 1;
+	for (;;)
+	{
+		auto const rc = ::write (wakeupFd, &one, sizeof (one));
+		if (rc == static_cast<ssize_t> (sizeof (one)))
+			return;
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			return;
+		error ("eventfd write: %s\n", std::strerror (errno));
+		return;
 	}
 #endif
 }
 
 ///////////////////////////////////////////////////////////////////////////
-Client::~Client () noexcept = default;
+Client::~Client () noexcept
+{
+	if (m_impl)
+	{
+		m_impl->terminate ();
+		m_impl->join ();
+	}
+}
 
 Client::Client () noexcept : m_impl (new ClientImpl{})
 {
@@ -444,15 +760,65 @@ Client &Client::operator= (Client &&) noexcept = default;
 
 bool Client::connect (char const *const host_, char const *const service_) noexcept
 {
-	if (m_impl->running.load (std::memory_order_relaxed))
 	{
-		error ("Already connected\n");
-		return false;
+		auto const lock = std::scoped_lock (m_impl->lifecycleMutex);
+		if (m_impl->lifecycleState != ClientImpl::LifecycleState::Idle)
+		{
+			error ("Already connected\n");
+			return false;
+		}
+		m_impl->quit.store (false, std::memory_order_release);
+		m_impl->lifecycleState = ClientImpl::LifecycleState::Connecting;
 	}
 
-	// reset buffer pools
+	struct ConnectGuard
+	{
+		ClientImpl *impl;
+		bool committed = false;
+		~ConnectGuard () noexcept
+		{
+			if (!committed)
+			{
+				impl->sock.reset ();
+#ifdef _WIN32
+				{
+					auto const lock = std::scoped_lock (impl->wakeupMutex);
+					if (impl->iocpHandle)
+					{
+						CloseHandle (impl->iocpHandle);
+						impl->iocpHandle = nullptr;
+					}
+				}
+#elif defined(RLBOT_CPP_USE_IO_URING)
+				{
+					auto const lock = std::scoped_lock (impl->wakeupMutex);
+					impl->ringDestructor.reset ();
+				}
+#else
+				{
+					auto const lock = std::scoped_lock (impl->wakeupMutex);
+					if (impl->wakeupFd >= 0)
+					{
+						::close (impl->wakeupFd);
+						impl->wakeupFd = -1;
+					}
+				}
+#endif
+				{
+					auto const lock      = std::scoped_lock (impl->lifecycleMutex);
+					++impl->joinGeneration;
+					impl->lifecycleState = ClientImpl::LifecycleState::Idle;
+				}
+				impl->lifecycleCv.notify_all ();
+			}
+		}
+	} connectGuard{m_impl.get ()};
+
+#if defined(_WIN32) || defined(RLBOT_CPP_USE_IO_URING)
+	// Reset buffer pools (POSIX keeps constructor-initialized pools immutable across reconnects)
 	for (unsigned i = 0; auto &pool : m_impl->bufferPools)
 		pool = Pool<Buffer>::create ("Buffer " + std::to_string (i++));
+#endif
 
 #ifdef _WIN32
 	if (!m_impl->wsaData.init ())
@@ -473,11 +839,15 @@ bool Client::connect (char const *const host_, char const *const service_) noexc
 		return false;
 
 #ifdef _WIN32
-	m_impl->iocpHandle = CreateIoCompletionPort (
-	    reinterpret_cast<HANDLE> (sock->fd ()), nullptr, COMPLETION_KEY_SOCKET, 0);
-	if (!m_impl->iocpHandle)
-		return false;
-#else
+	{
+		auto const handle = CreateIoCompletionPort (
+		    reinterpret_cast<HANDLE> (sock->fd ()), nullptr, COMPLETION_KEY_SOCKET, 0);
+		if (!handle)
+			return false;
+		auto const lock    = std::scoped_lock (m_impl->wakeupMutex);
+		m_impl->iocpHandle = handle;
+	}
+#elif defined(RLBOT_CPP_USE_IO_URING)
 	{
 		auto const rc = io_uring_queue_init (64, &m_impl->ring, 0);
 		if (rc < 0)
@@ -486,6 +856,7 @@ bool Client::connect (char const *const host_, char const *const service_) noexc
 			return false;
 		}
 
+		auto const lock        = std::scoped_lock (m_impl->wakeupMutex);
 		m_impl->ringDestructor = {&m_impl->ring, &io_uring_queue_exit};
 	}
 
@@ -555,9 +926,61 @@ bool Client::connect (char const *const host_, char const *const service_) noexc
 	}
 #endif
 
+	if (m_impl->quit.load (std::memory_order_acquire))
+		return false;
+
 	m_impl->sock = std::move (sock);
 
-	m_impl->outputQueue.reserve (128);
+#if !defined(_WIN32) && !defined(RLBOT_CPP_USE_IO_URING)
+	if (!m_impl->sock->setNonBlocking (true))
+		return false;
+
+	auto const wfd = ::eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (wfd < 0)
+	{
+		error ("eventfd: %s\n", std::strerror (errno));
+		return false;
+	}
+
+	{
+		auto const sendLock = std::unique_lock (m_impl->sendMutex);
+		{
+			auto const wlock = std::scoped_lock (m_impl->wakeupMutex);
+			m_impl->wakeupFd = wfd;
+		}
+
+		if (m_impl->quit.load (std::memory_order_acquire))
+			return false;
+
+		m_impl->inBuffer      = m_impl->getBuffer ();
+		m_impl->inStartOffset = 0;
+		m_impl->inEndOffset   = 0;
+
+		{
+			auto const lock = std::scoped_lock (m_impl->writerMutex);
+			m_impl->outputQueue.clear ();
+			m_impl->outputQueue.reserve (128);
+			m_impl->outStartOffset = 0;
+			m_impl->writerIdle     = true;
+			m_impl->acceptingWrites.store (true, std::memory_order_release);
+		}
+	}
+
+	m_impl->running.store (true, std::memory_order_release);
+	m_impl->serviceThread = std::thread (&Client::serviceThread, this);
+#else
+	{
+		auto const sendLock = std::unique_lock (m_impl->sendMutex);
+		if (m_impl->quit.load (std::memory_order_acquire))
+			return false;
+
+		auto const lock = std::scoped_lock (m_impl->writerMutex);
+		m_impl->outputQueue.clear ();
+		m_impl->outputQueue.reserve (128);
+		m_impl->outStartOffset = 0;
+		m_impl->writerIdle     = true;
+		m_impl->acceptingWrites.store (true, std::memory_order_release);
+	}
 
 	m_impl->serviceThread = std::thread (&Client::serviceThread, this);
 
@@ -565,14 +988,22 @@ bool Client::connect (char const *const host_, char const *const service_) noexc
 
 	m_impl->requestRead ();
 
-	m_impl->running.store (true, std::memory_order_relaxed);
+	m_impl->running.store (true, std::memory_order_release);
+#endif
+
+	{
+		auto const lock        = std::scoped_lock (m_impl->lifecycleMutex);
+		m_impl->lifecycleState = ClientImpl::LifecycleState::Connected;
+		connectGuard.committed = true;
+	}
+	m_impl->lifecycleCv.notify_all ();
 
 	return true;
 }
 
 bool Client::connected () const noexcept
 {
-	return m_impl->running.load (std::memory_order_relaxed);
+	return m_impl->running.load (std::memory_order_acquire);
 }
 
 void Client::terminate () noexcept
@@ -587,6 +1018,15 @@ void Client::join () noexcept
 
 void Client::sendInterfacePacket (rlbot::flat::InterfacePacketT const &packet_) noexcept
 {
+	if (!m_impl->acceptingWrites.load (std::memory_order_acquire) ||
+	    m_impl->quit.load (std::memory_order_acquire))
+		return;
+
+	auto const sendLock = std::shared_lock (m_impl->sendMutex);
+	if (!m_impl->acceptingWrites.load (std::memory_order_acquire) ||
+	    m_impl->quit.load (std::memory_order_acquire))
+		return;
+
 	auto fbb = m_impl->fbbPool->getObject ();
 	fbb->Finish (rlbot::flat::CreateInterfacePacket (*fbb, &packet_));
 
@@ -629,7 +1069,7 @@ void Client::sendInterfacePacket (rlbot::flat::InterfacePacketT const &packet_) 
 		error ("PostQueuedCompletionStatus: %s\n", errorMessage ());
 		m_impl->terminate ();
 	}
-#else
+#elif defined(RLBOT_CPP_USE_IO_URING)
 	auto lock = std::unique_lock (m_impl->ringSQMutex);
 
 	auto const sqe = io_uring_get_sqe (&m_impl->ring);
@@ -656,6 +1096,9 @@ void Client::sendInterfacePacket (rlbot::flat::InterfacePacketT const &packet_) 
 			error ("io_uring_submit: not submitted\n");
 		m_impl->terminate ();
 	}
+#else
+	// Queue was already non-empty; serviceThread will drain the newly appended item
+	// before clearing wantWrite or going back to poll() without POLLOUT.
 #endif
 }
 
@@ -836,6 +1279,126 @@ void Client::serviceThread () noexcept
 	tracy::SetThreadName ("serviceThread");
 #endif
 
+	struct RunningGuard
+	{
+		ClientImpl *impl;
+		~RunningGuard () noexcept
+		{
+			impl->running.store (false, std::memory_order_release);
+		}
+	} runningGuard{m_impl.get ()};
+
+#if !defined(_WIN32) && !defined(RLBOT_CPP_USE_IO_URING)
+	while (!m_impl->quit.load (std::memory_order_acquire)) [[likely]]
+	{
+		m_impl->drainWakeup ();
+
+		if (m_impl->quit.load (std::memory_order_acquire)) [[unlikely]]
+			break;
+
+		bool wantWrite = false;
+		if (!m_impl->flushWrites (wantWrite))
+			break;
+
+		if (m_impl->quit.load (std::memory_order_acquire)) [[unlikely]]
+			break;
+
+		pollfd pfds[2]{};
+		pfds[0].fd     = m_impl->sock->fd ();
+		pfds[0].events = POLLIN | (wantWrite ? POLLOUT : 0);
+		pfds[1].fd     = m_impl->wakeupFd;
+		pfds[1].events = POLLIN;
+
+		int rc;
+		{
+			ZoneScopedNS ("poll", 16);
+			do
+			{
+				rc = ::poll (pfds, 2, -1);
+			} while (rc < 0 && errno == EINTR);
+		}
+
+		if (rc < 0)
+		{
+			error ("poll: %s\n", std::strerror (errno));
+			break;
+		}
+
+		if (pfds[1].revents & (POLLERR | POLLNVAL)) [[unlikely]]
+		{
+			error ("poll: wakeup fd error (revents=0x%x)\n", pfds[1].revents);
+			break;
+		}
+
+		if (pfds[0].revents & POLLNVAL) [[unlikely]]
+		{
+			error ("poll: socket fd invalid\n");
+			break;
+		}
+
+		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))
+		{
+			bool sawDataOrEof            = false;
+			constexpr int MAX_READ_ITERS = 32;
+			for (int iter = 0;
+			     iter < MAX_READ_ITERS && !m_impl->quit.load (std::memory_order_acquire);
+			     ++iter)
+			{
+				auto const buffer = m_impl->inBuffer->data () + m_impl->inEndOffset;
+				auto const size   = m_impl->inBuffer->size () - m_impl->inEndOffset;
+				assert (size > 0);
+
+				ssize_t n;
+				do
+				{
+					n = ::recv (m_impl->sock->fd (), buffer, size, MSG_DONTWAIT);
+				} while (n < 0 && errno == EINTR);
+
+				if (n > 0)
+				{
+					sawDataOrEof = true;
+					handleRead (static_cast<std::size_t> (n));
+					if (!m_impl->quit.load (std::memory_order_acquire))
+					{
+						bool dummyWantWrite = false;
+						if (!m_impl->flushWrites (dummyWantWrite))
+							break;
+					}
+				}
+				else if (n == 0)
+				{
+					sawDataOrEof = true;
+					handleRead (0);
+					break;
+				}
+				else
+				{
+					if (errno == EAGAIN || errno == EWOULDBLOCK)
+						break;
+					error ("recv: %s\n", std::strerror (errno));
+					m_impl->terminate ();
+					break;
+				}
+			}
+
+			if (!sawDataOrEof && (pfds[0].revents & (POLLERR | POLLHUP)) &&
+			    !m_impl->quit.load (std::memory_order_acquire))
+			{
+				int sockErr          = 0;
+				socklen_t sockErrLen = sizeof (sockErr);
+				if (::getsockopt (
+				        m_impl->sock->fd (), SOL_SOCKET, SO_ERROR, &sockErr, &sockErrLen) == 0 &&
+				    sockErr != 0)
+					error ("socket error: %s\n", std::strerror (sockErr));
+				else
+					error ("poll: socket hangup/error (revents=0x%x)\n", pfds[0].revents);
+				break;
+			}
+		}
+	}
+
+	m_impl->terminate ();
+#else
 	while (!m_impl->quit.load (std::memory_order_relaxed)) [[likely]]
 	{
 #if _WIN32
@@ -919,6 +1482,7 @@ void Client::serviceThread () noexcept
 	}
 
 	m_impl->terminate ();
+#endif
 }
 
 void Client::handleRead (std::size_t count_) noexcept
@@ -985,6 +1549,20 @@ void Client::handleRead (std::size_t count_) noexcept
 		m_impl->inBuffer      = m_impl->getBuffer ();
 		m_impl->inStartOffset = 0;
 		m_impl->inEndOffset   = 0;
+	}
+	else if (m_impl->inEndOffset == m_impl->inBuffer->size ()) [[unlikely]]
+	{
+		// Partial header (< HEADER_SIZE bytes) at buffer end; copy to a fresh buffer for next read
+		auto const available = m_impl->inEndOffset - m_impl->inStartOffset;
+		assert (m_impl->inStartOffset != 0);
+		ZoneScopedNS ("move partial header", 16);
+		auto buffer = m_impl->getBuffer ();
+		std::memcpy (buffer->data (),
+		    &m_impl->inBuffer->operator[] (m_impl->inStartOffset),
+		    available);
+		m_impl->inBuffer      = std::move (buffer);
+		m_impl->inEndOffset   = available;
+		m_impl->inStartOffset = 0;
 	}
 
 	m_impl->requestRead ();
